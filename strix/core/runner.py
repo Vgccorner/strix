@@ -296,7 +296,6 @@ async def run_strix_scan(
     runtime_backend = str(getattr(settings.runtime, "backend", "docker"))
     runtime_workspace_root = "/workspace"
     if runtime_backend == "unix_local":
-        runtime_workspace_root = str(sandbox_session.state.manifest.root)
         scan_config = {
             **scan_config,
             "_runtime_backend": runtime_backend,
@@ -305,14 +304,13 @@ async def run_strix_scan(
 
     async def _spill_to_workspace(output_id: str, text: str) -> str | None:
         """Write an oversized tool result into the sandbox; return its path or None."""
-        spill_dir = (
-            f"{runtime_workspace_root}/.strix/tool-output"
-            if runtime_backend == "unix_local"
-            else WORKSPACE_SPILL_DIR
-        )
+        spill_dir = WORKSPACE_SPILL_DIR
         path = f"{spill_dir}/{output_id}.txt"
+        write_path = Path(path)
+        if runtime_backend == "unix_local":
+            write_path = Path(".tool-output") / f"{output_id}.txt"
         try:
-            await sandbox_session.write(Path(path), io.BytesIO(text.encode("utf-8")))
+            await sandbox_session.write(write_path, io.BytesIO(text.encode("utf-8")))
         except Exception:
             logger.exception("failed to spill tool output to sandbox workspace")
             return None

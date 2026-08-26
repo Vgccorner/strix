@@ -361,7 +361,7 @@ async def create_or_reuse(
     container_caido_url = f"http://127.0.0.1:{_CONTAINER_CAIDO_PORT}"
     environment: dict[str, str | EnvValue | EnvEntry] = {
         "PYTHONUNBUFFERED": "1",
-        **_host_identity_env(),
+        **(_host_identity_env() if backend_name != "unix_local" else {}),
     }
     if caido_proxy_enabled:
         environment.update(
@@ -426,6 +426,7 @@ async def create_or_reuse(
         "client": client,
         "session": session,
         "caido_client": caido_client,
+        "runtime_backend": backend_name,
     }
     _SESSION_CACHE[scan_id] = bundle
     logger.info("Sandbox session for scan %s ready and cached", scan_id)
@@ -433,12 +434,11 @@ async def create_or_reuse(
 
 
 async def cleanup(scan_id: str) -> None:
-    """Tear down ``scan_id``'s container and drop its cache entry.
+    """Tear down ``scan_id``'s sandbox and drop its cache entry.
 
-    Best-effort: any error during ``client.delete`` is logged and
-    swallowed. We never want a cleanup failure to prevent the next
-    scan from starting; the worst case is a stranded container that
-    Docker's normal reaping will catch on next ``docker prune``.
+    Docker cleanup remains best-effort. The source-only ``unix_local``
+    runtime propagates deletion failures so a run cannot appear successful
+    while its private source copy remains on disk.
     """
     bundle = _SESSION_CACHE.pop(scan_id, None)
     if bundle is None:
@@ -458,9 +458,11 @@ async def cleanup(scan_id: str) -> None:
         logger.info("Cleaned up sandbox session for scan %s", scan_id)
     except Exception:
         logger.exception(
-            "cleanup(%s): client.delete raised; container may need manual reaping",
+            "cleanup(%s): client.delete raised; sandbox resources may need manual cleanup",
             scan_id,
         )
+        if bundle.get("runtime_backend") == "unix_local":
+            raise
 
     docker_client = getattr(client, "docker_client", None)
     if docker_client is not None:

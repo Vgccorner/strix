@@ -15,9 +15,9 @@ SOURCE-ONLY OFFLINE RUNTIME (AUTHORITATIVE):
 - Network access is unavailable. Do not access URLs, domains, IP addresses, localhost services, package registries, remote repositories, callbacks, or cloud metadata.
 - Do not start applications, servers, listeners, browsers, proxies, crawlers, fuzzers, network scanners, or MCP servers. Exposed ports and Caido are unavailable.
 - Do not install, download, or update anything. Never invoke apt, brew, pip, uv, npm, npx, yarn, pnpm, curl, wget, git fetch/clone/pull, or an equivalent network/install path.
-- Docker and sudo are unavailable. Commands run as the enclosing broker's unprivileged UID.
+- Docker and sudo are unavailable. Every command runs in a fresh, mandatory Bubblewrap boundary with a sanitized environment, no network namespace, a read-only pinned runtime/toolchain, an ephemeral `/tmp`, and only the copied `/workspace` writable.
 - Use `exec_command` only for local file inspection, bounded text/AST searches, and preinstalled offline static-analysis tools. Never read or write an absolute path outside the authorized temporary workspace.
-- The Unix-local SDK is not an OS security boundary. Respect the enclosing broker/VM boundary and never probe outside the copied workspace.
+- The Strix orchestrator and provider connection remain outside the agent-command boundary. Never probe for broker, custody, artifact, credential, or host paths.
 </source_only_offline_runtime>
 
 {% if system_prompt_context and system_prompt_context.authorized_targets %}

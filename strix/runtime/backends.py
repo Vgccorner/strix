@@ -53,7 +53,31 @@ def _validate_unix_local_runs_root(path_stat: os.stat_result) -> None:
         )
 
 
+def _validate_unix_local_runs_ancestor_chain() -> None:
+    for candidate in reversed((_BROKER_RUNS_ROOT, *_BROKER_RUNS_ROOT.parents)):
+        try:
+            candidate_stat = candidate.lstat()
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(
+                f"Invalid unix_local broker runs-root ancestor {candidate}: {exc}",
+            ) from exc
+        if (
+            stat.S_ISLNK(candidate_stat.st_mode)
+            or not stat.S_ISDIR(candidate_stat.st_mode)
+            or resolved != candidate
+            or candidate_stat.st_uid != 0
+            or candidate_stat.st_gid != 0
+            or stat.S_IMODE(candidate_stat.st_mode) & 0o022
+        ):
+            raise ValueError(
+                "unix_local broker runs-root ancestors must be canonical, root-owned, "
+                f"root-grouped, and non-writable: {candidate}",
+            )
+
+
 def _validate_unix_local_broker_ancestors(path: Path) -> None:
+    _validate_unix_local_runs_ancestor_chain()
     work_dir = path.parent
     session_dir = work_dir.parent
     try:
@@ -133,7 +157,15 @@ def validate_backend_environment(name: str) -> Path | None:
             "The unix_local runtime requires the source-only network-none profile "
             f"({_NETWORK_PROFILE_ENV}=none).",
         )
-    return _unix_local_workspace_parent()
+    workspace_parent = _unix_local_workspace_parent()
+    _validate_unix_local_confinement(workspace_parent)
+    return workspace_parent
+
+
+def _validate_unix_local_confinement(workspace_parent: Path) -> None:
+    from strix.runtime.unix_local_bwrap import validate_bwrap_confinement
+
+    validate_bwrap_confinement(workspace_parent)
 
 
 def _validate_unix_local_workspace_root(root: str, parent: Path) -> None:
@@ -200,10 +232,10 @@ async def _unix_local_backend(
 ) -> tuple[Any, Any]:
     """Bring up a source-only session in an SDK-owned temporary directory.
 
-    ``UnixLocalSandboxClient`` executes as the current OS user, so it is only
-    admitted under Strix's explicit network-none profile. The surrounding
-    broker/VM remains the security boundary; this backend only gives each scan
-    an isolated, disposable workspace copy.
+    The pinned ``UnixLocalSandboxClient`` owns source materialization and
+    cleanup. Strix replaces its Linux command session with a mandatory,
+    executable-probed Bubblewrap boundary so agent commands receive neither
+    the orchestrator environment nor the host filesystem/network namespace.
     """
     _ = image
     if exposed_ports:
@@ -211,27 +243,27 @@ async def _unix_local_backend(
     if bind_mounts:
         raise ValueError("The unix_local runtime does not support host bind mounts.")
     workspace_parent = validate_backend_environment(_UNIX_LOCAL_BACKEND)
-    assert workspace_parent is not None
+    if workspace_parent is None:
+        raise RuntimeError("The unix_local workspace parent was not validated.")
 
-    from agents.sandbox.sandboxes.unix_local import (
-        UnixLocalSandboxClient,
-        UnixLocalSandboxClientOptions,
-    )
+    from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClientOptions
 
-    client = UnixLocalSandboxClient()
+    from strix.runtime.unix_local_bwrap import BwrapUnixLocalSandboxClient
+
+    client = BwrapUnixLocalSandboxClient()
     session = await client.create(
         options=UnixLocalSandboxClientOptions(exposed_ports=()),
         manifest=manifest,
     )
     try:
-        _validate_unix_local_workspace_root(session.state.manifest.root, workspace_parent)
+        _validate_unix_local_workspace_root(
+            str(client.host_workspace_root(session)),
+            workspace_parent,
+        )
         await session.start()
         # LocalDir needs read-only source grants while the SDK copies host
         # files. Do not retain those grants for commands the agent executes.
-        session.state.manifest = session.state.manifest.model_copy(
-            update={"extra_path_grants": ()},
-            deep=True,
-        )
+        client.clear_source_path_grants(session)
     except BaseException:
         with contextlib.suppress(Exception):
             await client.delete(session)
