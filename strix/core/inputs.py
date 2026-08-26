@@ -108,6 +108,8 @@ def build_root_task(scan_config: dict[str, Any]) -> str:
     targets = scan_config.get("targets", []) or []
     diff_scope = scan_config.get("diff_scope") or {}
     user_instructions = scan_config.get("user_instructions", "") or ""
+    workspace_root = str(scan_config.get("_runtime_workspace_root") or "/workspace").rstrip("/")
+    source_copy = scan_config.get("_runtime_backend") == "unix_local"
 
     sections: dict[str, list[str]] = {
         "Repositories": [],
@@ -121,7 +123,9 @@ def build_root_task(scan_config: dict[str, Any]) -> str:
         ttype = target.get("type")
         details = target.get("details") or {}
         workspace_subdir = details.get("workspace_subdir")
-        workspace_path = f"/workspace/{workspace_subdir}" if workspace_subdir else "/workspace"
+        workspace_path = (
+            f"{workspace_root}/{workspace_subdir}" if workspace_subdir else workspace_root
+        )
 
         if ttype == "repository":
             url = details.get("target_repo", "")
@@ -131,10 +135,15 @@ def build_root_task(scan_config: dict[str, Any]) -> str:
             )
         elif ttype == "local_code":
             path = details.get("target_path", "unknown")
+            location = (
+                "this is an isolated writable copy; the user's original directory "
+                "is not mounted and must remain unchanged"
+                if source_copy
+                else "this is the user's real directory, mounted live and writable — "
+                ".git/.agents/.codex are read-only"
+            )
             sections["Local Codebases"].append(
-                f"- {path} (available at: {workspace_path}; "
-                "this is the user's real directory, mounted live and writable — "
-                ".git/.agents/.codex are read-only)"
+                f"- {path} (available at: {workspace_path}; {location})"
             )
         elif ttype == "web_application":
             sections["URLs"].append(f"- {details.get('target_url', '')}")
@@ -153,13 +162,14 @@ def build_root_task(scan_config: dict[str, Any]) -> str:
     # listed apart from the targets so it never reads as scope.
     if workspace_mount := scan_config.get("workspace_mount") or "":
         subdir = scan_config.get("workspace_subdir") or ""
-        workspace_path = f"/workspace/{subdir}" if subdir else "/workspace"
+        workspace_path = f"{workspace_root}/{subdir}" if subdir else workspace_root
         parts.append("\n\nWorking Directory:")
-        parts.append(
-            f"- {workspace_mount} (available at: {workspace_path}; "
-            "this is the user's real directory, mounted live and writable — "
-            ".git/.agents/.codex are read-only)"
+        location = (
+            "an isolated writable copy; the user's original directory is not mounted"
+            if source_copy
+            else "the user's real directory, mounted live and writable"
         )
+        parts.append(f"- {workspace_mount} (available at: {workspace_path}; this is {location})")
         parts.append(
             "- No scan target was set. This directory is where you work, not a "
             "target to assess: the instructions below are the only source of "
@@ -191,6 +201,7 @@ def build_root_task(scan_config: dict[str, Any]) -> str:
 
 def build_scope_context(scan_config: dict[str, Any]) -> dict[str, Any]:
     authorized: list[dict[str, str]] = []
+    workspace_root = str(scan_config.get("_runtime_workspace_root") or "/workspace").rstrip("/")
     value_keys = {
         "repository": "target_repo",
         "local_code": "target_path",
@@ -205,7 +216,7 @@ def build_scope_context(scan_config: dict[str, Any]) -> dict[str, Any]:
         value = details.get(key, "") if key is not None else target.get("original", "")
 
         workspace_subdir = details.get("workspace_subdir")
-        workspace_path = f"/workspace/{workspace_subdir}" if workspace_subdir else ""
+        workspace_path = f"{workspace_root}/{workspace_subdir}" if workspace_subdir else ""
         authorized.append(
             {"type": ttype, "value": value, "workspace_path": workspace_path},
         )

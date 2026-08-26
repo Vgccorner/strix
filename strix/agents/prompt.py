@@ -7,6 +7,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
+from strix.config import load_settings
 from strix.skills import get_available_skills, load_skills, skill_search_dirs
 from strix.utils.resource_paths import get_strix_resource_path
 
@@ -24,6 +25,7 @@ def _resolve_skills(
     is_whitebox: bool = False,
     is_root: bool = False,
     is_diff_scoped: bool = False,
+    runtime_backend: str = "docker",
 ) -> list[str]:
     """Build the deduped, ordered skills list for the prompt render.
 
@@ -46,6 +48,12 @@ def _resolve_skills(
        ``analysis/fix_verification`` (only whitebox agents can attach an
        applyable ``fix_after``) and ``analysis/source_aware_discovery``.
     """
+    if runtime_backend == "unix_local":
+        # Legacy skill bodies mix source guidance with Docker, network,
+        # install, browser, and dynamic-testing directions. The reviewed
+        # source-only instructions live directly in the system template.
+        return []
+
     ordered: list[str] = list(requested or [])
     ordered.append(f"scan_modes/{scan_mode}")
     if is_diff_scoped:
@@ -93,21 +101,29 @@ def render_system_prompt(
             ),
         )
 
+        runtime_backend = load_settings().runtime.backend
         skills_to_load = _resolve_skills(
             requested=skills,
             scan_mode=scan_mode,
             is_whitebox=is_whitebox,
             is_root=is_root,
             is_diff_scoped=is_diff_scoped,
+            runtime_backend=runtime_backend,
         )
         skill_content = load_skills(skills_to_load)
         env.globals["get_skill"] = lambda name: skill_content.get(name, "")
 
-        rendered = env.get_template("system_prompt.jinja").render(
+        template_name = (
+            "system_prompt_source_only.jinja"
+            if runtime_backend == "unix_local"
+            else "system_prompt.jinja"
+        )
+        rendered = env.get_template(template_name).render(
             loaded_skill_names=list(skill_content.keys()),
-            available_skills=get_available_skills(),
+            available_skills=({} if runtime_backend == "unix_local" else get_available_skills()),
             interactive=interactive,
             is_root=is_root,
+            runtime_backend=runtime_backend,
             system_prompt_context=system_prompt_context or {},
             **skill_content,
         )

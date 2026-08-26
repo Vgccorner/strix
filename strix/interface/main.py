@@ -41,6 +41,7 @@ from strix.interface.update_check import (
 from strix.interface.utils import (
     build_final_stats_text,
 )
+from strix.runtime.backends import validate_backend_environment
 from strix.telemetry import posthog, scarf
 from strix.telemetry.logging import configure_dependency_logging
 
@@ -410,6 +411,16 @@ def _bootstrap_scan(args: argparse.Namespace) -> None:
     telemetry_start(args)
 
 
+def _prepare_runtime_backend() -> None:
+    """Run Docker-specific startup checks only for the Docker backend."""
+    backend_name = load_settings().runtime.backend
+    validate_backend_environment(backend_name)
+    if backend_name != "docker":
+        return
+    check_docker_installed()
+    pull_docker_image()
+
+
 def main() -> None:
     configure_dependency_logging()
 
@@ -443,8 +454,7 @@ def main() -> None:
             restart_after_update()
         sys.exit(0)
 
-    check_docker_installed()
-    pull_docker_image()
+    _prepare_runtime_backend()
 
     # In setup mode the TUI collects the target, then runs prepare_run(),
     # warm-up, and telemetry itself once the user starts the scan.

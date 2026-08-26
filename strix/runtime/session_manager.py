@@ -11,10 +11,16 @@ from typing import TYPE_CHECKING, Any
 
 from agents.sandbox.entries import BaseEntry, File, LocalDir
 from agents.sandbox.manifest import Environment, Manifest
+from agents.sandbox.workspace_paths import SandboxPathGrant
 
 from strix.config import load_settings
 from strix.core.paths import run_dir_for, runtime_state_dir
-from strix.runtime.backends import backend_supports_bind_mounts, get_backend
+from strix.runtime.backends import (
+    backend_supports_bind_mounts,
+    get_backend,
+    validate_backend_environment,
+    validate_backend_targets,
+)
 from strix.runtime.caido_bootstrap import bootstrap_caido
 from strix.runtime.caido_handle import CaidoBootstrapHandle
 
@@ -42,9 +48,18 @@ _WORKSPACE_ROOT = "/workspace"
 _PROTECTED_METADATA_NAMES = (".git", ".agents", ".codex")
 
 
-def _caido_proxy_enabled() -> bool:
+def _caido_proxy_enabled(backend_name: str = "docker") -> bool:
     """Return whether the sandbox can expose and bootstrap its Caido sidecar."""
+    if backend_name == "unix_local":
+        return False
     return os.environ.get(_DOCKER_SANDBOX_NETWORK_ENV, "").strip() != "none"
+
+
+def _log_caido_disabled(backend_name: str) -> None:
+    if backend_name == "unix_local":
+        logger.info("Caido proxy unavailable in the source-only unix_local runtime")
+    else:
+        logger.info("Caido proxy disabled for Docker sandbox network=none")
 
 
 def _host_identity_env() -> dict[str, str]:
@@ -83,6 +98,25 @@ def build_manifest_entries(local_sources: list[dict[str, Any]]) -> dict[str | Pa
             continue
         entries[ws_subdir] = LocalDir(src=Path(host_path).expanduser().resolve())
     return entries
+
+
+def build_manifest_source_grants(
+    local_sources: list[dict[str, Any]],
+) -> tuple[SandboxPathGrant, ...]:
+    """Grant manifest materialization read-only access to each source tree."""
+    grants: list[SandboxPathGrant] = []
+    seen: set[str] = set()
+    for src in local_sources:
+        ws_subdir = src.get("workspace_subdir") or ""
+        host_path = src.get("source_path") or ""
+        if not ws_subdir or not host_path:
+            continue
+        resolved = str(Path(host_path).expanduser().resolve())
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        grants.append(SandboxPathGrant(path=resolved, read_only=True))
+    return tuple(grants)
 
 
 def _extra_file_rel_path(workspace_path: str) -> str | None:
@@ -262,35 +296,44 @@ async def create_or_reuse(
     *,
     image: str,
     local_sources: list[dict[str, Any]],
+    targets: list[dict[str, Any]] | None = None,
     extra_files: list[dict[str, Any]] | None = None,
     status_sink: StatusSink | None = None,
 ) -> dict[str, Any]:
     """Return the existing session bundle for ``scan_id`` or create a new one.
 
-    Each ``local_sources`` entry exposes its host ``source_path`` at
-    ``/workspace/<workspace_subdir>`` inside the container.
+    Each ``local_sources`` entry appears at ``<workspace_subdir>`` under the
+    runtime workspace. Docker bind-mounts the source at ``/workspace``;
+    ``unix_local`` copies it into an SDK-owned temporary workspace.
 
     Each ``extra_files`` entry (``{"workspace_path": "/workspace/<rel>",
     "content": bytes | str}``) lands as a single file at its ``workspace_path``
     regardless of backend: an in-memory ``File`` manifest entry on manifest
     backends, a read-only bind mount of a host-staged copy on bind-mount
-    backends.
+    backends. ``/workspace`` is the portable manifest path and resolves under
+    the backend's concrete workspace root.
     """
 
     def report(phase: str) -> None:
         if status_sink is not None:
             status_sink(phase)
 
+    backend_name = load_settings().runtime.backend
+    validate_backend_targets(backend_name, targets or [])
+    if backend_name == "unix_local" and not local_sources:
+        raise ValueError("The unix_local runtime requires at least one local source directory.")
+    validate_backend_environment(backend_name)
+
     cached = _SESSION_CACHE.get(scan_id)
     if cached is not None:
         logger.info("Reusing existing sandbox session for scan %s", scan_id)
         return cached
 
-    backend_name = load_settings().runtime.backend
     backend = get_backend(backend_name)
 
     if backend_supports_bind_mounts(backend_name):
         bind_mounts = build_bind_mounts(local_sources)
+        source_grants: tuple[SandboxPathGrant, ...] = ()
         entries: dict[str | Path, BaseEntry] = {}
         if extra_files:
             staging_dir = runtime_state_dir(run_dir_for(scan_id)) / "extra_files"
@@ -300,10 +343,13 @@ async def create_or_reuse(
     else:
         bind_mounts = []
         entries = build_manifest_entries(local_sources)
+        source_grants = (
+            build_manifest_source_grants(local_sources) if backend_name == "unix_local" else ()
+        )
         if extra_files:
             entries.update(build_extra_file_entries(extra_files, local_sources))
 
-    caido_proxy_enabled = _caido_proxy_enabled()
+    caido_proxy_enabled = _caido_proxy_enabled(backend_name)
 
     # Caido runs as an in-container sidecar; HTTP(S) traffic from any
     # process started via ``session.exec`` (the SDK's Shell tool, etc.)
@@ -330,6 +376,7 @@ async def create_or_reuse(
     manifest = Manifest(
         entries=entries,
         environment=Environment(value=environment),
+        extra_path_grants=source_grants,
     )
 
     logger.info(
@@ -338,7 +385,11 @@ async def create_or_reuse(
         backend_name,
         image,
     )
-    report("Starting sandbox container")
+    report(
+        "Starting sandbox workspace"
+        if backend_name == "unix_local"
+        else "Starting sandbox container"
+    )
     client, session = await backend(
         image=image,
         manifest=manifest,
@@ -369,7 +420,7 @@ async def create_or_reuse(
             )
         )
     else:
-        logger.info("Caido proxy disabled for Docker sandbox network=none")
+        _log_caido_disabled(backend_name)
 
     bundle = {
         "client": client,

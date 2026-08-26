@@ -31,6 +31,7 @@ from strix.interface.utils import (
     stage_api_specs,
     write_fetched_collection,
 )
+from strix.runtime.backends import validate_backend_targets
 from strix.telemetry import posthog, scarf
 from strix.utils.api_spec import (
     SpecParseError,
@@ -114,6 +115,11 @@ def build_targets_info(args: argparse.Namespace) -> None:
             target_type, target_dict = infer_target_type(target)
         except ValueError as e:
             raise ValueError(f"Invalid target '{target}': {e}") from None
+
+        validate_backend_targets(
+            load_settings().runtime.backend,
+            [{"type": target_type, "details": target_dict}],
+        )
 
         if target_type == "local_code":
             display_target = target_dict.get("target_path", target)

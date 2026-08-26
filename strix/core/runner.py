@@ -285,6 +285,7 @@ async def run_strix_scan(
         scan_id,
         image=image,
         local_sources=local_sources or [],
+        targets=scan_config.get("targets") or [],
         extra_files=extra_files,
         status_sink=status_sink,
     )
@@ -292,10 +293,24 @@ async def run_strix_scan(
     logger.info("Sandbox ready for scan %s", scan_id)
 
     sandbox_session = bundle["session"]
+    runtime_backend = str(getattr(settings.runtime, "backend", "docker"))
+    runtime_workspace_root = "/workspace"
+    if runtime_backend == "unix_local":
+        runtime_workspace_root = str(sandbox_session.state.manifest.root)
+        scan_config = {
+            **scan_config,
+            "_runtime_backend": runtime_backend,
+            "_runtime_workspace_root": runtime_workspace_root,
+        }
 
     async def _spill_to_workspace(output_id: str, text: str) -> str | None:
         """Write an oversized tool result into the sandbox; return its path or None."""
-        path = f"{WORKSPACE_SPILL_DIR}/{output_id}.txt"
+        spill_dir = (
+            f"{runtime_workspace_root}/.strix/tool-output"
+            if runtime_backend == "unix_local"
+            else WORKSPACE_SPILL_DIR
+        )
+        path = f"{spill_dir}/{output_id}.txt"
         try:
             await sandbox_session.write(Path(path), io.BytesIO(text.encode("utf-8")))
         except Exception:
@@ -361,7 +376,7 @@ async def run_strix_scan(
         from strix.tools.mcp import connect_mcp_servers, load_user_mcp_configs
 
         try:
-            user_mcp_configs = load_user_mcp_configs()
+            user_mcp_configs = [] if runtime_backend == "unix_local" else load_user_mcp_configs()
             if user_mcp_configs:
                 connections = await connect_mcp_servers(user_mcp_configs)
                 mcp_servers = [c.server for c in connections]

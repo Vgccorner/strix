@@ -594,6 +594,19 @@ _BASE_TOOLS: tuple[Tool, ...] = (
     stop_agent,
 )
 
+_UNIX_LOCAL_DISABLED_TOOLS = frozenset(
+    {
+        "load_skill",
+        "web_search",
+        "list_requests",
+        "view_request",
+        "repeat_request",
+        "list_sitemap",
+        "view_sitemap_entry",
+        "scope_rules",
+    }
+)
+
 
 # Extra tools registered for scan agents. Mirrors
 # ``strix.runtime.backends.register_backend``: register before the first
@@ -677,14 +690,18 @@ def build_strix_agent(
             system_prompt_context=system_prompt_context,
         )
 
-    agent_tools = [*_EXTRA_TOOLS, *(extra_tools or [])]
+    runtime_backend = load_settings().runtime.backend
+    agent_tools = [] if runtime_backend == "unix_local" else [*_EXTRA_TOOLS, *(extra_tools or [])]
     if interactive:
         # Yielding to the user is only meaningful when one is attached.
         agent_tools.append(respond_to_user)
+    base_tools = list(_BASE_TOOLS)
+    if runtime_backend == "unix_local":
+        base_tools = [tool for tool in base_tools if tool.name not in _UNIX_LOCAL_DISABLED_TOOLS]
     if is_root:
-        tools: list[Tool] = [*_BASE_TOOLS, *agent_tools, finish_scan]
+        tools: list[Tool] = [*base_tools, *agent_tools, finish_scan]
     else:
-        tools = [*_BASE_TOOLS, *agent_tools, agent_finish]
+        tools = [*base_tools, *agent_tools, agent_finish]
     _ensure_unique_tool_names(tools)
     tools = [
         _with_bounded_result(_with_strictness(_with_coerced_arguments(tool), strict_tool_schemas))
