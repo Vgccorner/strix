@@ -67,7 +67,10 @@ _RUNTIME_ROOT = Path("/usr")
 # This names a fresh in-namespace tmpfs, not host temporary storage.
 _SANDBOX_TMP = "/tmp"  # noqa: S108  # nosec B108
 _SANDBOX_HOME = f"{_SANDBOX_TMP}/home"
-_SYSTEM_FILES = (Path("/etc/ld.so.cache"),)
+_SYSTEM_FILES = (
+    Path("/etc/ld.so.cache"),
+    Path("/etc/ssl/certs/ca-certificates.crt"),
+)
 _HIDDEN_HOST_IDENTITY_FILES = (
     "/etc/passwd",
     "/etc/group",
@@ -156,6 +159,17 @@ with open("/proc/self/status", encoding="ascii") as stream:
     }
 workspace_stat = os.stat("/workspace")
 home_stat = os.stat("/tmp/home")
+try:
+    with open("/etc/ssl/certs/ca-certificates.crt", "rb") as stream:
+        ca_bundle_readable_nonempty = bool(stream.read(1))
+except OSError:
+    ca_bundle_readable_nonempty = False
+try:
+    with open("/.strix-bwrap-probe", "x", encoding="utf-8") as stream:
+        stream.write("root\n")
+    synthetic_root_write_errno = 0
+except OSError as exc:
+    synthetic_root_write_errno = exc.errno or -1
 with open("/workspace/.strix-bwrap-probe", "w", encoding="utf-8") as stream:
     stream.write("workspace\n")
 with open("/tmp/.strix-bwrap-probe", "w", encoding="utf-8") as stream:
@@ -210,6 +224,9 @@ print(json.dumps({
         for database in ("passwd", "group")
     ),
     "host_workspace_hidden": not os.path.exists(host_workspace),
+    "ca_bundle_readable_nonempty": ca_bundle_readable_nonempty,
+    "synthetic_root_read_only": bool(os.statvfs("/").f_flag & os.ST_RDONLY),
+    "synthetic_root_write_errno": synthetic_root_write_errno,
     "runtime_read_only": bool(os.statvfs("/usr").f_flag & os.ST_RDONLY),
     "toolchain_read_only": bool(
         os.statvfs("/opt/purple-loop/toolchain").f_flag & os.ST_RDONLY
@@ -361,6 +378,7 @@ def _trusted_root_owned_path(
         or path_stat.st_uid != 0
         or path_stat.st_gid != 0
         or mode & 0o022
+        or (regular_file and path_stat.st_nlink != 1)
         or (exact_mode is not None and mode != exact_mode)
     ):
         expected = f"mode {exact_mode:04o}" if exact_mode is not None else "non-writable"
@@ -452,6 +470,10 @@ def build_bwrap_command(
             str(_TOOLCHAIN_ROOT),
             "--dir",
             "/etc",
+            "--dir",
+            "/etc/ssl",
+            "--dir",
+            "/etc/ssl/certs",
         ),
     )
     for path in _SYSTEM_FILES:
@@ -484,6 +506,8 @@ def build_bwrap_command(
             "--bind",
             str(workspace_root),
             str(_VIRTUAL_WORKSPACE_ROOT),
+            "--remount-ro",
+            "/",
             "--chdir",
             str(_VIRTUAL_WORKSPACE_ROOT),
             "--",
@@ -524,6 +548,9 @@ def _validate_probe_payload(payload: object, *, parent_namespaces: dict[str, int
         "forbidden_paths_hidden": True,
         "host_identity_files_hidden": True,
         "host_workspace_hidden": True,
+        "ca_bundle_readable_nonempty": True,
+        "synthetic_root_read_only": True,
+        "synthetic_root_write_errno": errno.EROFS,
         "runtime_read_only": True,
         "toolchain_read_only": True,
         "workspace_private": True,

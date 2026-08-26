@@ -522,6 +522,10 @@ def test_bwrap_command_has_fixed_boundary_and_environment(tmp_path: Path) -> Non
     bind_index = command.index("--bind")
     assert command[bind_index + 1 : bind_index + 3] == [str(workspace), "/workspace"]
     assert command.count(str(workspace)) == 1
+    remount_index = command.index("--remount-ro")
+    assert command[remount_index : remount_index + 2] == ["--remount-ro", "/"]
+    assert command.count("--remount-ro") == 1
+    assert bind_index < remount_index < command.index("--chdir")
 
     clearenv_index = command.index("--clearenv")
     assert command[: clearenv_index + 1] == [
@@ -580,9 +584,16 @@ def test_bwrap_command_has_fixed_boundary_and_environment(tmp_path: Path) -> Non
         "/opt/purple-loop/toolchain",
         "--dir",
         "/etc",
+        "--dir",
+        "/etc/ssl",
+        "--dir",
+        "/etc/ssl/certs",
         "--ro-bind",
         "/etc/ld.so.cache",
         "/etc/ld.so.cache",
+        "--ro-bind",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/certs/ca-certificates.crt",
         "--symlink",
         "usr/bin",
         "/bin",
@@ -609,13 +620,18 @@ def test_bwrap_command_has_fixed_boundary_and_environment(tmp_path: Path) -> Non
         "--bind",
         str(workspace),
         "/workspace",
+        "--remount-ro",
+        "/",
         "--chdir",
         "/workspace",
         "--",
         "python3",
         "-V",
     ]
-    assert paths["system_files"] == (Path("/etc/ld.so.cache"),)
+    assert paths["system_files"] == (
+        Path("/etc/ld.so.cache"),
+        Path("/etc/ssl/certs/ca-certificates.crt"),
+    )
     assert paths["hidden_host_identity_files"] == (
         "/etc/passwd",
         "/etc/group",
@@ -892,6 +908,29 @@ def test_bwrap_rejects_a_writable_runtime_ancestor(
         )
 
 
+def test_bwrap_rejects_a_hard_linked_system_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    system_file = Path("/etc/ssl/certs/ca-certificates.crt")
+    path_stat = SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o644,
+        st_uid=0,
+        st_gid=0,
+        st_nlink=2,
+    )
+
+    def fake_resolve(path: Path, *, strict: bool = False) -> Path:
+        _ = strict
+        return path
+
+    monkeypatch.setattr(unix_local_bwrap, "_validate_trusted_ancestor_chain", lambda _path: None)
+    monkeypatch.setattr(Path, "lstat", lambda _path: path_stat)
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    with pytest.raises(ValueError, match="canonical, root-owned"):
+        unix_local_bwrap._trusted_root_owned_path(system_file, regular_file=True)
+
+
 def _safe_probe_payload(parent_namespaces: dict[str, int]) -> dict[str, Any]:
     return {
         "env": dict(unix_local_bwrap.fixed_child_environment()),
@@ -905,6 +944,9 @@ def _safe_probe_payload(parent_namespaces: dict[str, int]) -> dict[str, Any]:
         "forbidden_paths_hidden": True,
         "host_identity_files_hidden": True,
         "host_workspace_hidden": True,
+        "ca_bundle_readable_nonempty": True,
+        "synthetic_root_read_only": True,
+        "synthetic_root_write_errno": errno.EROFS,
         "runtime_read_only": True,
         "toolchain_read_only": True,
         "workspace_private": True,
@@ -957,6 +999,33 @@ def test_bwrap_probe_fails_closed_on_reused_namespace() -> None:
     payload["namespaces"]["net"] = parent_namespaces["net"]
 
     with pytest.raises(ValueError, match="fresh namespaces"):
+        unix_local_bwrap._validate_probe_payload(
+            payload,
+            parent_namespaces=parent_namespaces,
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "unsafe_value"),
+    [
+        ("ca_bundle_readable_nonempty", False),
+        ("synthetic_root_read_only", False),
+        ("synthetic_root_write_errno", 0),
+        ("workspace_written", False),
+        ("tmp_written", False),
+    ],
+)
+def test_bwrap_probe_requires_read_only_root_and_writable_data_mounts(
+    field: str,
+    unsafe_value: object,
+) -> None:
+    parent_namespaces = {
+        name: index for index, name in enumerate(unix_local_bwrap._NAMESPACE_NAMES, start=10)
+    }
+    payload = _safe_probe_payload(parent_namespaces)
+    payload[field] = unsafe_value
+
+    with pytest.raises(ValueError, match="unsafe sandbox layout"):
         unix_local_bwrap._validate_probe_payload(
             payload,
             parent_namespaces=parent_namespaces,
