@@ -3,7 +3,8 @@ from __future__ import annotations
 import logging
 import logging.handlers
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -12,6 +13,7 @@ from strix.telemetry import logging as tlog
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from io import TextIOWrapper
     from pathlib import Path
 
 
@@ -36,8 +38,8 @@ def _clean_tracked_loggers() -> Iterator[None]:
     tlog._active_setup_token = None
 
 
-def _file_handler(logger: logging.Logger) -> logging.handlers.RotatingFileHandler:
-    return next(h for h in logger.handlers if isinstance(h, logging.handlers.RotatingFileHandler))
+def _file_handler(logger: logging.Logger) -> tlog._BoundedRotatingFileHandler:
+    return next(h for h in logger.handlers if isinstance(h, tlog._BoundedRotatingFileHandler))
 
 
 class _StatefulMessage:
@@ -49,6 +51,11 @@ class _StatefulMessage:
         index = min(self.calls, len(self._values) - 1)
         self.calls += 1
         return self._values[index]
+
+
+class _RenderFailure:
+    def __str__(self) -> str:
+        raise OSError("injected render EIO")
 
 
 def _record(message: object) -> logging.LogRecord:
@@ -437,6 +444,84 @@ def test_teardown_reports_flush_error_closes_fd_and_retains_slot_until_retry(
     assert tlog._active_setup_token is None
     teardown_b = tlog.setup_scan_logging(tmp_path / "b")
     teardown_b()
+
+
+@pytest.mark.parametrize("fault_stage", ["render", "rollover", "write", "flush"])
+def test_emit_failure_is_latched_and_makes_teardown_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault_stage: str,
+) -> None:
+    teardown = tlog.setup_scan_logging(tmp_path / "a")
+    handler = _file_handler(logging.getLogger("strix"))
+    underlying_stream = handler.stream
+    assert underlying_stream is not None
+    monkeypatch.setattr(logging, "raiseExceptions", False)
+    record = _record(_RenderFailure() if fault_stage == "render" else "message")
+
+    if fault_stage == "rollover":
+        underlying_stream.buffer.write(b"x")
+        underlying_stream.flush()
+        handler.maxBytes = 1
+
+        def _fail_rollover() -> None:
+            raise OSError("injected rollover EIO")
+
+        monkeypatch.setattr(handler, "doRollover", _fail_rollover)
+    elif fault_stage == "write":
+
+        def _fail_write(_stream: TextIOWrapper, _payload: bytes) -> None:
+            raise OSError("injected write EIO")
+
+        monkeypatch.setattr(handler, "_write_payload", _fail_write)
+    elif fault_stage == "flush":
+        fault_stream = Mock(wraps=underlying_stream)
+        fault_stream.flush.side_effect = OSError("injected emit flush EIO")
+        handler.stream = cast("TextIOWrapper", fault_stream)
+
+    handler.handle(record)
+    if fault_stage == "flush":
+        handler.stream = underlying_stream
+
+    latched = handler._failure_latch.first_failure()
+    assert latched is not None
+    assert fault_stage in str(latched)
+
+    with pytest.raises(tlog.ScanLoggingTeardownError) as exc_info:
+        teardown()
+
+    assert not exc_info.value.resource_cleanup_failed
+    assert any(fault_stage in str(failure) for failure in exc_info.value.failures)
+    assert underlying_stream.closed
+    assert tlog._active_setup_token is None
+
+    with pytest.raises(tlog.ScanLoggingTeardownError) as repeated:
+        teardown()
+    assert repeated.value is exc_info.value
+
+    teardown_b = tlog.setup_scan_logging(tmp_path / "b")
+    teardown_b()
+
+
+def test_failure_latch_preserves_first_failure_under_concurrency() -> None:
+    latch = tlog._ScanLoggingFailureLatch()
+    failures = [OSError(f"failure-{index}") for index in range(32)]
+    barrier = threading.Barrier(len(failures))
+
+    def _record_failure(failure: OSError) -> None:
+        barrier.wait()
+        latch.record(failure)
+
+    threads = [threading.Thread(target=_record_failure, args=(failure,)) for failure in failures]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    first = latch.first_failure()
+    assert first in failures
+    latch.record(OSError("later"))
+    assert latch.first_failure() is first
 
 
 def test_teardown_only_removes_its_own_tagged_handlers(tmp_path: Path) -> None:

@@ -89,11 +89,27 @@ class UnsafeScanLogPathError(RuntimeError):
 
 
 class ScanLoggingTeardownError(RuntimeError):
-    """Raised after a scan-logging teardown encounters an I/O failure."""
+    """Raised when teardown observes an internal logging or cleanup failure."""
 
     def __init__(self, failures: list[BaseException], *, resource_cleanup_failed: bool) -> None:
-        super().__init__(f"scan-logging teardown failed ({len(failures)} I/O error(s))")
+        super().__init__(f"scan-logging teardown failed ({len(failures)} internal error(s))")
+        self.failures = tuple(failures)
         self.resource_cleanup_failed = resource_cleanup_failed
+
+
+class _ScanLoggingFailureLatch:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._failure: BaseException | None = None
+
+    def record(self, failure: BaseException) -> None:
+        with self._lock:
+            if self._failure is None:
+                self._failure = failure
+
+    def first_failure(self) -> BaseException | None:
+        with self._lock:
+            return self._failure
 
 
 def _encoded_len(text: str) -> int:
@@ -251,7 +267,7 @@ def _normalize_preexisting_logs(log_path: Path, max_bytes: int) -> None:
 
 def _build_scan_handlers(
     log_path: Path, *, debug: bool, token: object
-) -> tuple[logging.Handler, logging.Handler]:
+) -> tuple[logging.Handler, logging.Handler, _ScanLoggingFailureLatch]:
     formatter = logging.Formatter(_FORMAT, datefmt=_DATEFMT)
     context_filter = _StrixContextFilter()
 
@@ -267,6 +283,8 @@ def _build_scan_handlers(
     file_handler.setFormatter(formatter)
     file_handler.addFilter(context_filter)
     setattr(file_handler, _HANDLER_TAG, token)
+    failure_latch = _ScanLoggingFailureLatch()
+    file_handler._failure_latch = failure_latch
 
     stream_handler = logging.StreamHandler()
     stream_handler.setLevel(logging.DEBUG if debug else logging.ERROR)
@@ -275,7 +293,7 @@ def _build_scan_handlers(
     stream_handler.addFilter(_StdoutQuietFilter())
     setattr(stream_handler, _HANDLER_TAG, token)
 
-    return file_handler, stream_handler
+    return file_handler, stream_handler, failure_latch
 
 
 def _attach_scan_handlers(
@@ -342,6 +360,8 @@ class _BoundedRotatingFileHandler(logging.handlers.RotatingFileHandler):
     so ``maxBytes`` is a hard bound on every current/backup file, not a
     best-effort target.
     """
+
+    _failure_latch: _ScanLoggingFailureLatch
 
     def _open(self) -> TextIOWrapper:
         """Open the active log without following links or translating newlines."""
@@ -436,8 +456,10 @@ class _BoundedRotatingFileHandler(logging.handlers.RotatingFileHandler):
             payload = self._render_payload(record)
             stream = self._prepare_stream(len(payload))
             self._write_payload(stream, payload)
-        except Exception:  # noqa: BLE001 - mirrors logging.Handler fail-safe behavior
-            self.handleError(record)
+        except Exception as exc:  # noqa: BLE001 - failure is latched for teardown
+            self._failure_latch.record(exc)
+            with contextlib.suppress(Exception):
+                self.handleError(record)
 
     def doRollover(self) -> None:  # noqa: N802  overrides stdlib
         """Rotate active to .1 with descriptor-relative, no-follow checks."""
@@ -591,12 +613,17 @@ def setup_scan_logging(run_dir: Path, *, debug: bool | None = None) -> Callable[
 
     file_handler: logging.Handler | None = None
     stream_handler: logging.Handler | None = None
+    failure_latch: _ScanLoggingFailureLatch | None = None
     try:
         run_dir.mkdir(parents=True, exist_ok=True)
         log_path = run_dir / "strix.log"
         _normalize_preexisting_logs(log_path, _LOG_MAX_BYTES)
 
-        file_handler, stream_handler = _build_scan_handlers(log_path, debug=debug, token=token)
+        file_handler, stream_handler, failure_latch = _build_scan_handlers(
+            log_path,
+            debug=debug,
+            token=token,
+        )
         _attach_scan_handlers(file_handler, stream_handler)
     except Exception:
         with _setup_lock:
@@ -608,22 +635,33 @@ def setup_scan_logging(run_dir: Path, *, debug: bool | None = None) -> Callable[
                 _active_setup_token = None
         raise
 
-    assert file_handler is not None and stream_handler is not None
+    assert file_handler is not None and stream_handler is not None and failure_latch is not None
 
     teardown_lock = threading.Lock()
     torn_down = False
+    terminal_error: ScanLoggingTeardownError | None = None
 
     def _teardown() -> None:
-        nonlocal torn_down
+        nonlocal terminal_error, torn_down
         global _active_setup_token  # noqa: PLW0603
 
         with teardown_lock:
             if torn_down:
+                if terminal_error is not None:
+                    raise terminal_error
                 return
             with _setup_lock:
                 if _active_setup_token is token:
                     _detach_scan_handlers((file_handler, stream_handler))
                     _active_setup_token = None
+                emit_failure = failure_latch.first_failure()
+                if emit_failure is not None:
+                    terminal_error = ScanLoggingTeardownError(
+                        [emit_failure],
+                        resource_cleanup_failed=False,
+                    )
                 torn_down = True
+            if terminal_error is not None:
+                raise terminal_error from emit_failure
 
     return _teardown
