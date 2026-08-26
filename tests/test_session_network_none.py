@@ -75,6 +75,7 @@ async def test_network_none_disables_caido_startup(monkeypatch: pytest.MonkeyPat
     assert session.resolved_ports == []
     assert bundle["caido_client"] is None
     assert "Setting up the proxy" not in phases
+    assert "HOST_GATEWAY" not in environment
     assert not {"http_proxy", "https_proxy", "ALL_PROXY", "NO_PROXY"} & environment.keys()
 
 
@@ -110,5 +111,6 @@ async def test_default_network_keeps_caido_startup(monkeypatch: pytest.MonkeyPat
     assert environment["http_proxy"] == "http://127.0.0.1:48080"
     assert environment["https_proxy"] == "http://127.0.0.1:48080"
     assert environment["ALL_PROXY"] == "http://127.0.0.1:48080"
+    assert environment["HOST_GATEWAY"] == "host.docker.internal"
     assert bootstrap_calls == [(session, "http://127.0.0.1:48080", "http://127.0.0.1:48080")]
     await bundle["caido_client"].aclose()

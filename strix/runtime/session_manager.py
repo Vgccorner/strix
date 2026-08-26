@@ -315,12 +315,12 @@ async def create_or_reuse(
     container_caido_url = f"http://127.0.0.1:{_CONTAINER_CAIDO_PORT}"
     environment: dict[str, str | EnvValue | EnvEntry] = {
         "PYTHONUNBUFFERED": "1",
-        "HOST_GATEWAY": "host.docker.internal",
         **_host_identity_env(),
     }
     if caido_proxy_enabled:
         environment.update(
             {
+                "HOST_GATEWAY": "host.docker.internal",
                 "http_proxy": container_caido_url,
                 "https_proxy": container_caido_url,
                 "ALL_PROXY": container_caido_url,

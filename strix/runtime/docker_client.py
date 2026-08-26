@@ -6,15 +6,14 @@ extending ``create_kwargs`` before ``containers.create`` is called. We subclass
 and reimplement the method body verbatim from the SDK source, with three
 deltas:
 
-1. Drop the SDK's ``entrypoint=["tail"]`` override; supply ``["tail", "-f",
-   "/dev/null"]`` as ``command`` instead. This lets our image's
-   ``docker-entrypoint.sh`` actually run — without it, ``caido-cli`` never
-   starts inside the container and ``bootstrap_caido`` retries against a
-   dead port.
-2. Append NET_ADMIN/NET_RAW to ``cap_add`` (required by ``nmap -sS`` and
-   other raw-socket tools).
-3. Add ``host.docker.internal`` → host-gateway to ``extra_hosts`` so the
-   agent can reach host-served apps.
+1. Preserve the image ENTRYPOINT for normal scans and supply ``["tail", "-f",
+   "/dev/null"]`` as ``command``. This lets ``docker-entrypoint.sh`` initialize
+   Caido. Network-isolated scans restore the SDK's simple tail ENTRYPOINT so
+   source-only work does not start or configure the proxy sidecar.
+2. For networked scans, append NET_ADMIN/NET_RAW to ``cap_add`` (required by
+   ``nmap -sS`` and other raw-socket tools).
+3. For networked scans, add ``host.docker.internal`` → host-gateway to
+   ``extra_hosts`` so the agent can reach host-served apps.
 
 Pinned to ``openai-agents==0.14.6``. Bumping the SDK requires
 re-merging the parent body. Track upstream for an injection hook.
@@ -64,6 +63,33 @@ def _apply_sandbox_network(create_kwargs: dict[str, Any]) -> None:
     if network:
         create_kwargs["network"] = network
         create_kwargs.pop("ports", None)
+
+
+def _apply_strix_network_policy(
+    create_kwargs: dict[str, Any],
+    sandbox_network: str | None,
+) -> list[str]:
+    """Apply Strix entrypoint, capability, and host-gateway policy."""
+    raw_cap_add = create_kwargs.get("cap_add", [])
+    cap_add = cast("list[str]", raw_cap_add if isinstance(raw_cap_add, list) else list(raw_cap_add))
+    if not isinstance(raw_cap_add, list):
+        create_kwargs["cap_add"] = cap_add
+
+    if sandbox_network == "none":
+        create_kwargs.update(
+            entrypoint=["tail"],
+            command=["-f", "/dev/null"],
+        )
+        return cap_add
+
+    create_kwargs["cap_add"] = cap_add
+    for cap in ("NET_ADMIN", "NET_RAW"):
+        if cap not in cap_add:
+            cap_add.append(cap)
+
+    extra_hosts = create_kwargs.setdefault("extra_hosts", {})
+    extra_hosts["host.docker.internal"] = "host-gateway"
+    return cap_add
 
 
 def _apply_resource_limits(create_kwargs: dict[str, Any]) -> None:
@@ -174,6 +200,8 @@ class StrixDockerSandboxClient(DockerSandboxClient):
         exposed_ports: tuple[int, ...] = (),
         session_id: uuid.UUID | None = None,
     ) -> Container:
+        sandbox_network = _sandbox_network()
+
         # ----- BEGIN VERBATIM COPY of DockerSandboxClient._create_container -----
         # SDK ref: src/agents/sandbox/sandboxes/docker.py:1434-1477 (v0.14.6).
         if not self.image_exists(image):
@@ -220,17 +248,10 @@ class StrixDockerSandboxClient(DockerSandboxClient):
             }
         # ----- END VERBATIM COPY -----
 
-        # Strix injections — append, don't overwrite, so FUSE/SYS_ADMIN survives.
-        cap_add = create_kwargs.setdefault("cap_add", [])
-        if not isinstance(cap_add, list):
-            cap_add = list(cap_add)
-            create_kwargs["cap_add"] = cap_add
-        for cap in ("NET_ADMIN", "NET_RAW"):
-            if cap not in cap_add:
-                cap_add.append(cap)
-
-        extra_hosts = create_kwargs.setdefault("extra_hosts", {})
-        extra_hosts["host.docker.internal"] = "host-gateway"
+        # Strix injections — normal scans retain the image entrypoint and gain
+        # network-scanning caps + host gateway. Source-only scans bypass the
+        # Caido entrypoint and retain only capabilities required by the manifest.
+        cap_add = _apply_strix_network_policy(create_kwargs, sandbox_network)
 
         _apply_sandbox_network(create_kwargs)
         _apply_resource_limits(create_kwargs)
