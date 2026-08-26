@@ -9,9 +9,11 @@ call at a time against the shared client.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from agents.tool_context import ToolContext
 
 from strix.runtime.caido_handle import CaidoBootstrapHandle
 from strix.tools.proxy import caido_api, tools
@@ -208,6 +210,24 @@ async def test_ctx_client_returns_client_when_present() -> None:
 async def test_ctx_client_returns_none_without_client() -> None:
     assert await tools._ctx_client(cast("Any", _Ctx({}))) is None
     assert await tools._ctx_client(cast("Any", _Ctx(None))) is None
+
+
+async def test_proxy_tool_reports_unavailable_without_client() -> None:
+    ctx = ToolContext(
+        context={"caido_client": None},
+        tool_name="list_requests",
+        tool_call_id="call-1",
+        tool_arguments="{}",
+    )
+    raw = await tools.list_requests.on_invoke_tool(
+        ctx,
+        "{}",
+    )
+
+    assert json.loads(raw) == {
+        "success": False,
+        "error": "Caido client not available in run context",
+    }
 
 
 async def test_ctx_client_resolves_bootstrap_handle() -> None:

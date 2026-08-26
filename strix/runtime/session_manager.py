@@ -20,6 +20,8 @@ from strix.runtime.caido_handle import CaidoBootstrapHandle
 
 
 if TYPE_CHECKING:
+    from agents.sandbox.manifest import EnvEntry, EnvValue
+
     from strix.runtime.status import StatusSink
 
 
@@ -29,6 +31,8 @@ logger = logging.getLogger(__name__)
 # In-container Caido sidecar port (matches the image's caido-cli bind).
 _CONTAINER_CAIDO_PORT = 48080
 
+_DOCKER_SANDBOX_NETWORK_ENV = "STRIX_DOCKER_SANDBOX_NETWORK"
+
 
 _SESSION_CACHE: dict[str, dict[str, Any]] = {}
 
@@ -36,6 +40,11 @@ _SESSION_CACHE: dict[str, dict[str, Any]] = {}
 _WORKSPACE_ROOT = "/workspace"
 
 _PROTECTED_METADATA_NAMES = (".git", ".agents", ".codex")
+
+
+def _caido_proxy_enabled() -> bool:
+    """Return whether the sandbox can expose and bootstrap its Caido sidecar."""
+    return os.environ.get(_DOCKER_SANDBOX_NETWORK_ENV, "").strip() != "none"
 
 
 def _host_identity_env() -> dict[str, str]:
@@ -294,25 +303,33 @@ async def create_or_reuse(
         if extra_files:
             entries.update(build_extra_file_entries(extra_files, local_sources))
 
+    caido_proxy_enabled = _caido_proxy_enabled()
+
     # Caido runs as an in-container sidecar; HTTP(S) traffic from any
     # process started via ``session.exec`` (the SDK's Shell tool, etc.)
     # picks up these env vars automatically. ``NO_PROXY`` keeps the
     # agent-browser CDP daemon's localhost traffic from looping back
-    # through Caido.
+    # through Caido. A Docker sandbox on the special ``none`` network
+    # cannot expose the sidecar, so its manifest intentionally omits the
+    # proxy environment entirely.
     container_caido_url = f"http://127.0.0.1:{_CONTAINER_CAIDO_PORT}"
-    manifest = Manifest(
-        entries=entries,
-        environment=Environment(
-            value={
-                "PYTHONUNBUFFERED": "1",
-                "HOST_GATEWAY": "host.docker.internal",
-                **_host_identity_env(),
+    environment: dict[str, str | EnvValue | EnvEntry] = {
+        "PYTHONUNBUFFERED": "1",
+        "HOST_GATEWAY": "host.docker.internal",
+        **_host_identity_env(),
+    }
+    if caido_proxy_enabled:
+        environment.update(
+            {
                 "http_proxy": container_caido_url,
                 "https_proxy": container_caido_url,
                 "ALL_PROXY": container_caido_url,
                 "NO_PROXY": "localhost,127.0.0.1",
-            },
-        ),
+            }
+        )
+    manifest = Manifest(
+        entries=entries,
+        environment=Environment(value=environment),
     )
 
     logger.info(
@@ -325,30 +342,34 @@ async def create_or_reuse(
     client, session = await backend(
         image=image,
         manifest=manifest,
-        exposed_ports=(_CONTAINER_CAIDO_PORT,),
+        exposed_ports=(_CONTAINER_CAIDO_PORT,) if caido_proxy_enabled else (),
         bind_mounts=bind_mounts,
     )
 
-    report("Setting up the proxy")
-    caido_endpoint = await session.resolve_exposed_port(_CONTAINER_CAIDO_PORT)
-    scheme = "https" if caido_endpoint.tls else "http"
-    host_caido_url = f"{scheme}://{caido_endpoint.host}:{caido_endpoint.port}"
-    logger.debug("Caido host endpoint resolved: %s", host_caido_url)
+    caido_client: CaidoBootstrapHandle | None = None
+    if caido_proxy_enabled:
+        report("Setting up the proxy")
+        caido_endpoint = await session.resolve_exposed_port(_CONTAINER_CAIDO_PORT)
+        scheme = "https" if caido_endpoint.tls else "http"
+        host_caido_url = f"{scheme}://{caido_endpoint.host}:{caido_endpoint.port}"
+        logger.debug("Caido host endpoint resolved: %s", host_caido_url)
 
-    # The Caido login + project setup polls the guest for a couple of seconds
-    # and nothing needs the client before the first proxy tool call, so it
-    # runs concurrently with the rest of scan start; consumers resolve the
-    # handle at first use (see CaidoBootstrapHandle).
-    caido_client = CaidoBootstrapHandle(
-        asyncio.create_task(
-            bootstrap_caido(
-                session,
-                host_url=host_caido_url,
-                container_url=container_caido_url,
-            ),
-            name=f"caido-bootstrap-{scan_id}",
+        # The Caido login + project setup polls the guest for a couple of seconds
+        # and nothing needs the client before the first proxy tool call, so it
+        # runs concurrently with the rest of scan start; consumers resolve the
+        # handle at first use (see CaidoBootstrapHandle).
+        caido_client = CaidoBootstrapHandle(
+            asyncio.create_task(
+                bootstrap_caido(
+                    session,
+                    host_url=host_caido_url,
+                    container_url=container_caido_url,
+                ),
+                name=f"caido-bootstrap-{scan_id}",
+            )
         )
-    )
+    else:
+        logger.info("Caido proxy disabled for Docker sandbox network=none")
 
     bundle = {
         "client": client,
